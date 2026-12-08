@@ -733,7 +733,7 @@ public abstract class RealmBase extends LifecycleMBeanBase implements org.apache
 
                 boolean matched = false;
                 for (String pattern : patterns) {
-                    if (pattern.equals("/")) {
+                    if (pattern.equals("/") && securityCollection.findMethod(method)) {
                         matched = true;
                         break;
                     }
