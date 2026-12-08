@@ -16,9 +16,11 @@
  */
 package org.apache.catalina.valves.rewrite;
 
+import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
 import java.io.PrintWriter;
+import java.io.Reader;
 import java.net.HttpURLConnection;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
@@ -43,6 +45,7 @@ import org.apache.catalina.startup.TesterServlet;
 import org.apache.catalina.startup.Tomcat;
 import org.apache.catalina.startup.TomcatBaseTest;
 import org.apache.catalina.valves.ValveBase;
+import org.apache.juli.logging.LogFactory;
 import org.apache.tomcat.util.buf.ByteChunk;
 import org.apache.tomcat.util.buf.UDecoder;
 
@@ -85,6 +88,92 @@ public class TestRewriteValve extends TomcatBaseTest {
     @Test
     public void testNonNormalizedPathRewrite() throws Exception {
         doTestRewrite("RewriteRule ^/b/(.*) /b/../a/$1", "/b/%255A", "/b/../a/%255A");
+    }
+
+    @Test
+    public void testChainMatch() throws Exception {
+        // The first rule matches so the chained (second) rule is applied to the result
+        doTestRewrite("RewriteRule ^/a(.*) /b$1 [C]\n" +
+                "RewriteRule ^/b(.*) /c$1", "/a/x", "/c/x");
+    }
+
+    @Test
+    public void testChainHeadNoMatch() throws Exception {
+        // The first rule does not match so the whole chain, including the
+        // terminal rule that would otherwise match, must be skipped. If the
+        // terminal rule were incorrectly applied the request would be rewritten
+        // to /W/x.
+        doTestRewrite("RewriteRule ^/never(.*) /c$1 [C]\n" +
+                "RewriteRule ^/c(.*) /W$1", "/c/x", "/c/x");
+    }
+
+    @Test
+    public void testChainMiddleNoMatch() throws Exception {
+        // The first rule matches but the second (chained) rule does not, so the
+        // rest of the chain, including the terminal rule, must be skipped and
+        // the result of the first rule is retained. If the terminal rule were
+        // incorrectly applied the request would be rewritten to /W/y.
+        doTestRewrite("RewriteRule ^/a(.*) /c$1 [C]\n" +
+                "RewriteRule ^/nomatch(.*) /x$1 [C]\n" +
+                "RewriteRule ^/c(.*) /W$1", "/a/y", "/c/y");
+    }
+
+    @Test
+    public void testChainNoTerminalRuleNoMatch() throws Exception {
+        // The first rule does not match and every remaining rule is part of the
+        // chain (there is no terminal rule). The whole chain must be skipped. If
+        // the remaining chained rule were incorrectly applied the request would
+        // be rewritten to /W/x.
+        doTestRewrite("RewriteRule ^/never(.*) /c$1 [C]\n" +
+                "RewriteRule ^/c(.*) /W$1 [C]", "/c/x", "/c/x");
+    }
+
+    @Test
+    public void testNextRestartsFromFirstRule() throws Exception {
+        // The [N] flag must restart processing from the first rule. The first
+        // rule only matches the result of the second rule. If processing were
+        // restarted from the second rule the first rule would never be applied
+        // and the request would end at /c/b.
+        doTestRewrite("RewriteRule ^/c/b(.*)$ /W/b$1 [L]\n" +
+                "RewriteRule ^/c/a(.*)$ /c/b$1 [N]", "/c/a", "/W/b");
+    }
+
+    @Test
+    public void testQueryStringQSAThenQSD() throws Exception {
+        // QSD on a later rule must take precedence over QSA on an earlier rule
+        // and the original query string must not be appended.
+        doTestRewrite("RewriteRule ^/b/(.*) /c/$1?id=1 [QSA]\n" +
+                "RewriteRule ^/c/(.*) /c/$1 [QSD]", "/b/d?je=2", "/c/d", "id=1");
+    }
+
+    @Test
+    public void testRedirectTrailingQuestionMarkDiscardsQueryString() throws Exception {
+        // A trailing '?' in the substitution discards the original query
+        // string and must not appear in the redirect location.
+        doTestRedirect("RewriteRule ^/from/a$ /to/b? [R]", "/redirect/from/a?je=2", "/redirect/to/b", 302);
+    }
+
+    @Test(timeout = 30000)
+    public void testParseReadErrorDoesNotLoop() throws Exception {
+        RewriteValve rewriteValve = new RewriteValve() {
+            {
+                containerLog = LogFactory.getLog(TestRewriteValve.class);
+            }
+        };
+        // A reader that always fails must not cause parse() to loop forever
+        BufferedReader reader = new BufferedReader(new Reader() {
+            @Override
+            public int read(char[] cbuf, int off, int len) throws IOException {
+                throw new IOException("Simulated read failure");
+            }
+
+            @Override
+            public void close() throws IOException {
+                // NO-OP
+            }
+        });
+        rewriteValve.parse(reader);
+        Assert.assertEquals("", rewriteValve.getConfiguration());
     }
 
     // BZ 57863
